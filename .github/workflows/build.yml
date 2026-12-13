@@ -25,8 +25,15 @@ jobs:
         with:
           gradle-version: 9.6.0
 
+      # Retries because Maven Central sometimes rate-limits shared CI runners (HTTP 429)
       - name: Build
-        run: gradle clean build
+        run: |
+          for i in 1 2 3; do
+            gradle clean build && exit 0
+            echo "Attempt $i failed, retrying in 30s..."
+            sleep 30
+          done
+          exit 1
 
       - name: Upload mod jar
         uses: actions/upload-artifact@v4
