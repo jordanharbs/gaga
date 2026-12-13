@@ -121,6 +121,13 @@ public class DispenserVisualScreen extends Screen {
 
         addRenderableWidget(Button.builder(Component.literal("Done"), b -> onClose())
                 .bounds(cx + 2, 208, 148, 20).build());
+
+        addRenderableWidget(Button.builder(
+                Component.literal("Picked-up item shows as visual: " + (cfg.swapPickedUp ? "ON" : "OFF")), b -> {
+                    cfg.swapPickedUp = !cfg.swapPickedUp;
+                    cfg.save();
+                    rebuildWidgets();
+                }).bounds(cx - 150, 232, 300, 20).build());
     }
 
     @Override
