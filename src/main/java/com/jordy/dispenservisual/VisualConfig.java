@@ -24,6 +24,8 @@ public final class VisualConfig {
     public boolean enabled = true;
     /** If true, the visual only applies while the chosen item is inside that dispenser (as last seen when you opened it). */
     public boolean requireItemInside = false;
+    /** If true, the item you pick up from a configured dispenser also shows as the visual item in your inventory. */
+    public boolean swapPickedUp = true;
     /** dimension -> (block pos as long -> item id) */
     public Map<String, Map<Long, String>> dispensers = new HashMap<>();
 
