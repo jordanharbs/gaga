@@ -10,6 +10,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -27,6 +28,7 @@ import net.minecraft.world.phys.HitResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -35,8 +37,10 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Client-only visual swap. When an item entity pops out of a dispenser you configured,
- * the item it shows on YOUR screen is replaced with the one you chose. The server is never touched.
+ * Client-only visual swap.
+ *  1. Item entities that pop out of a configured dispenser look like your chosen item.
+ *  2. When you pick one up, the stack that lands in your inventory also looks like your chosen item.
+ * The server is never touched, so the real item is still what you actually own.
  */
 public class DispenserVisualClient implements ClientModInitializer {
     public static final String MOD_ID = "dispenservisual";
@@ -45,8 +49,44 @@ public class DispenserVisualClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static KeyMapping menuKey;
 
-    /** entity id -> item it should look like */
-    private final Map<Integer, Item> tracked = new HashMap<>();
+    /** A dropped item entity we are disguising. */
+    private static final class Tracked {
+        final Item visual;
+        Item real; // learned once the server's entity data arrives
+        double x, y, z;
+
+        Tracked(Item visual, ItemEntity e) {
+            this.visual = visual;
+            this.x = e.getX();
+            this.y = e.getY();
+            this.z = e.getZ();
+        }
+    }
+
+    /** A picked-up item we are waiting to see arrive in the inventory. */
+    private static final class Pending {
+        final Item real, visual;
+        int ticksLeft = 40;
+
+        Pending(Item real, Item visual) {
+            this.real = real;
+            this.visual = visual;
+        }
+    }
+
+    /** An inventory slot we are disguising. */
+    private static final class SlotSwap {
+        final Item real, visual;
+
+        SlotSwap(Item real, Item visual) {
+            this.real = real;
+            this.visual = visual;
+        }
+    }
+
+    private final Map<Integer, Tracked> tracked = new HashMap<>();
+    private final List<Pending> pending = new ArrayList<>();
+    private final Map<Integer, SlotSwap> swaps = new HashMap<>();
     /** "dimension|pos" -> item types seen inside that dispenser the last time you opened it */
     private final Map<String, Set<Item>> seenContents = new HashMap<>();
 
@@ -80,7 +120,6 @@ public class DispenserVisualClient implements ClientModInitializer {
         while (toggleKey.consumeClick()) {
             cfg.enabled = !cfg.enabled;
             cfg.save();
-            if (!cfg.enabled) tracked.clear();
             McCompat.message(client,
                     Component.literal("Dispenser visuals: " + (cfg.enabled ? "ON" : "OFF")));
         }
@@ -92,14 +131,31 @@ public class DispenserVisualClient implements ClientModInitializer {
         }
 
         ClientLevel level = client.level;
-        if (level == null) {
+        LocalPlayer player = client.player;
+        if (level == null || player == null) {
             tracked.clear();
+            pending.clear();
+            swaps.clear();
             return;
         }
-        if (!cfg.enabled) return;
+
+        if (!cfg.enabled) {
+            tracked.clear();
+            pending.clear();
+            restoreSwaps(player);
+            return;
+        }
 
         detectNewDrops(level, cfg);
-        applyTracked(level);
+        applyTracked(level, player, cfg);
+
+        if (cfg.swapPickedUp) {
+            processPending(player);
+            maintainSwaps(player);
+        } else {
+            pending.clear();
+            restoreSwaps(player);
+        }
     }
 
     private BlockPos findLookedAtDispenser(Minecraft client) {
@@ -133,32 +189,98 @@ public class DispenserVisualClient implements ClientModInitializer {
 
             Direction facing = state.getValue(DispenserBlock.FACING);
             AABB front = new AABB(pos.relative(facing)).inflate(0.3);
-            List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, front);
-            for (ItemEntity e : items) {
+            for (ItemEntity e : level.getEntitiesOfClass(ItemEntity.class, front)) {
                 if (e.tickCount <= 4 && !tracked.containsKey(e.getId())) {
-                    tracked.put(e.getId(), visual);
+                    tracked.put(e.getId(), new Tracked(visual, e));
                 }
             }
         }
     }
 
     /** Keeps the swapped item applied (the server's entity data packet can arrive after we swap). */
-    private void applyTracked(ClientLevel level) {
-        Iterator<Map.Entry<Integer, Item>> it = tracked.entrySet().iterator();
+    private void applyTracked(ClientLevel level, LocalPlayer player, VisualConfig cfg) {
+        Iterator<Map.Entry<Integer, Tracked>> it = tracked.entrySet().iterator();
         while (it.hasNext()) {
-            Map.Entry<Integer, Item> entry = it.next();
+            Map.Entry<Integer, Tracked> entry = it.next();
+            Tracked t = entry.getValue();
             Entity entity = level.getEntity(entry.getKey());
+
             if (!(entity instanceof ItemEntity itemEntity) || itemEntity.isRemoved()) {
+                // Gone. If it vanished right next to us, treat it as picked up.
+                if (cfg.swapPickedUp && t.real != null && t.real != t.visual
+                        && player.distanceToSqr(t.x, t.y, t.z) < 6.25) {
+                    pending.add(new Pending(t.real, t.visual));
+                }
                 it.remove();
                 continue;
             }
-            Item visual = entry.getValue();
+
+            t.x = itemEntity.getX();
+            t.y = itemEntity.getY();
+            t.z = itemEntity.getZ();
+
             ItemStack current = itemEntity.getItem();
-            if (current.getItem() != visual) {
-                int count = Math.min(Math.max(current.getCount(), 1), visual.getDefaultMaxStackSize());
-                itemEntity.setItem(new ItemStack(visual, count));
+            if (t.real == null && !current.isEmpty() && current.getItem() != t.visual) {
+                t.real = current.getItem();
+            }
+            if (current.getItem() != t.visual) {
+                int count = Math.min(Math.max(current.getCount(), 1), t.visual.getDefaultMaxStackSize());
+                itemEntity.setItem(new ItemStack(t.visual, count));
             }
         }
+    }
+
+    // ------------------------------------------------------------ inventory visual
+
+    /** After a pickup, find the stack of the real item in the inventory and disguise it. */
+    private void processPending(LocalPlayer player) {
+        Iterator<Pending> it = pending.iterator();
+        while (it.hasNext()) {
+            Pending p = it.next();
+            boolean done = false;
+            // 0-8 hotbar, 9-35 main inventory
+            for (int slot = 0; slot < 36 && !done; slot++) {
+                if (swaps.containsKey(slot)) continue;
+                ItemStack stack = player.getInventory().getItem(slot);
+                if (!stack.isEmpty() && stack.getItem() == p.real) {
+                    swaps.put(slot, new SlotSwap(p.real, p.visual));
+                    done = true;
+                }
+            }
+            if (done || --p.ticksLeft <= 0) it.remove();
+        }
+    }
+
+    /** Re-applies the disguise if the server resends the slot, and forgets slots that changed. */
+    private void maintainSwaps(LocalPlayer player) {
+        Iterator<Map.Entry<Integer, SlotSwap>> it = swaps.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<Integer, SlotSwap> entry = it.next();
+            int slot = entry.getKey();
+            SlotSwap swap = entry.getValue();
+            ItemStack stack = player.getInventory().getItem(slot);
+
+            if (stack.getItem() == swap.real && !stack.isEmpty()) {
+                int count = Math.min(stack.getCount(), swap.visual.getDefaultMaxStackSize());
+                player.getInventory().setItem(slot, new ItemStack(swap.visual, count));
+            } else if (stack.getItem() != swap.visual) {
+                it.remove(); // you moved/used it; stop tracking
+            }
+        }
+    }
+
+    /** Puts the real items back on screen (toggle off / setting off). */
+    private void restoreSwaps(LocalPlayer player) {
+        if (swaps.isEmpty()) return;
+        for (Map.Entry<Integer, SlotSwap> entry : swaps.entrySet()) {
+            int slot = entry.getKey();
+            SlotSwap swap = entry.getValue();
+            ItemStack stack = player.getInventory().getItem(slot);
+            if (!stack.isEmpty() && stack.getItem() == swap.visual) {
+                player.getInventory().setItem(slot, new ItemStack(swap.real, stack.getCount()));
+            }
+        }
+        swaps.clear();
     }
 
     // ------------------------------------------------------------ remembering dispenser contents
